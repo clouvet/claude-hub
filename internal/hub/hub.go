@@ -128,6 +128,9 @@ func (h *Hub) registerClient(client *Client) {
 	// Add client to session
 	h.clients[client.sessionID][client] = true
 
+	// Cancel any pending grace period since a client is connecting
+	h.processMgr.CancelGracePeriod()
+
 	// Create session if it doesn't exist
 	sess := h.sessions[client.sessionID]
 	if sess == nil {
@@ -216,10 +219,11 @@ func (h *Hub) unregisterClient(client *Client) {
 			log.Printf("Client %s disconnected from session %s (%d clients remaining)",
 				client.clientID, client.sessionID, len(h.clients[client.sessionID]))
 
-			// Clean up empty session (keep process running for now)
+			// Clean up empty session - start grace period before killing process
 			if len(h.clients[client.sessionID]) == 0 {
 				delete(h.clients, client.sessionID)
-				log.Printf("No more clients for session %s (process still running)", client.sessionID)
+				log.Printf("No more clients for session %s, starting grace period", client.sessionID)
+				h.processMgr.StartGracePeriod(client.sessionID)
 			}
 		}
 	}
