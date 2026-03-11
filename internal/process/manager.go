@@ -4,12 +4,15 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"time"
 )
 
 // Manager manages Claude processes
 type Manager struct {
-	processes map[string]*HeadlessProcess
-	mu        sync.RWMutex
+	processes      map[string]*HeadlessProcess
+	mu             sync.RWMutex
+	graceTimer     *time.Timer
+	graceSessionID string
 }
 
 // NewManager creates a new process manager
@@ -19,14 +22,28 @@ func NewManager() *Manager {
 	}
 }
 
-// Spawn spawns a new headless Claude process for a session
+// Spawn spawns a new headless Claude process for a session.
+// Enforces singleton behavior: only one process can exist at a time.
+// If a process exists for a different session, it is killed first.
 func (m *Manager) Spawn(sessionID, cwd, claudeSessionID string) (*HeadlessProcess, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// Check if process already exists
+	// Cancel any pending grace period since we're spawning
+	m.cancelGracePeriodLocked()
+
+	// Check if process already exists for this session
 	if existing, ok := m.processes[sessionID]; ok {
 		return existing, nil
+	}
+
+	// Singleton enforcement: kill any existing process for a different session
+	for existingID, existingHP := range m.processes {
+		log.Printf("[%s] Killing existing process for session %s to enforce singleton", sessionID, existingID)
+		if err := existingHP.Kill(); err != nil {
+			log.Printf("[%s] Error killing existing process: %v", existingID, err)
+		}
+		delete(m.processes, existingID)
 	}
 
 	// Create new process
@@ -90,6 +107,64 @@ func (m *Manager) SendMessage(sessionID string, content interface{}) error {
 	}
 
 	return hp.SendMessage(content)
+}
+
+// StartGracePeriod starts a 10-second timer to kill the process for the given session.
+// If no client reconnects within the grace period, the process is killed.
+func (m *Manager) StartGracePeriod(sessionID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	// Cancel any existing grace timer
+	m.cancelGracePeriodLocked()
+
+	log.Printf("[%s] Starting 10s grace period before killing process", sessionID)
+	m.graceSessionID = sessionID
+	m.graceTimer = time.AfterFunc(10*time.Second, func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+
+		// Only kill if the grace period hasn't been cancelled
+		if m.graceSessionID == sessionID {
+			if hp, ok := m.processes[sessionID]; ok {
+				log.Printf("[%s] Grace period expired, killing process", sessionID)
+				if err := hp.Kill(); err != nil {
+					log.Printf("[%s] Error killing process after grace period: %v", sessionID, err)
+				}
+				delete(m.processes, sessionID)
+			}
+			m.graceSessionID = ""
+			m.graceTimer = nil
+		}
+	})
+}
+
+// CancelGracePeriod cancels any active grace period timer.
+func (m *Manager) CancelGracePeriod() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cancelGracePeriodLocked()
+}
+
+// cancelGracePeriodLocked cancels the grace timer (caller must hold the lock).
+func (m *Manager) cancelGracePeriodLocked() {
+	if m.graceTimer != nil {
+		log.Printf("[%s] Grace period cancelled", m.graceSessionID)
+		m.graceTimer.Stop()
+		m.graceTimer = nil
+		m.graceSessionID = ""
+	}
+}
+
+// GetActiveSessionID returns the session ID of the currently active process, or "" if none.
+func (m *Manager) GetActiveSessionID() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	for sessionID := range m.processes {
+		return sessionID
+	}
+	return ""
 }
 
 // GetActiveGeneratingCount returns the number of processes currently generating
